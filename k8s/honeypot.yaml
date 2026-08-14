@@ -1,0 +1,194 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: honeypot
+---
+# Evidence lives on a PVC (local-path -> /var/lib/rancher/k3s/storage). It is
+# data, not installed software: `kubectl delete ns honeypot` removes the lot.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: evidence
+  namespace: honeypot
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: canary
+  namespace: honeypot
+type: Opaque
+stringData:
+  # Empty = the entrypoint generates a plausible random value instead. That
+  # matters: a literal placeholder like OPTIONAL-CANARYTOKEN-AWS-ID gets
+  # exfiltrated verbatim and tells the attacker the host is instrumented.
+  # (That exact leak happened in the 2026-08-12 capture.)
+  #
+  # gemini-key: decoy only. A Google API key cannot be a canarytoken — there is
+  # no provider-side use-reporting for them — so it proves theft via the pcap
+  # rather than alerting on use. Leave blank for a generated decoy.
+  gemini-key: ""
+  # These CAN be real canarytokens and DO alert on use. Generate free
+  # "AWS credentials" and "Web bug / URL" tokens at https://canarytokens.org.
+  # Attacker tooling auto-validates harvested AWS keys, so that one fires fast.
+  aws-id: ""
+  aws-secret: ""
+  canary-url: ""
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: honeypot
+  namespace: honeypot
+  labels: {app: honeypot}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: honeypot}
+  template:
+    metadata:
+      labels: {app: honeypot}
+    spec:
+      # No service account token — the original diffy pod had no RBAC and
+      # there is no reason to hand this one an API credential.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: hypervisor
+          image: fedora:44
+          command: ["/config/entrypoint.sh"]
+          securityContext:
+            # Needed for /dev/kvm, tap creation and nftables in this netns.
+            # Accepted trade: the container is not a security boundary here,
+            # the VM is.
+            privileged: true
+          env:
+            - name: APP_PORT
+              value: "3000"
+            # The miner observed in the real incident used 2.4 GB RSS. Below
+            # ~3 GB it OOMs instead of reproducing what you want to capture.
+            - name: VM_MEM
+              value: "3072"
+            - name: VM_CPUS
+              value: "2"
+            - name: SNAP_INTERVAL
+              value: "1800"
+            - name: MEM_INTERVAL
+              value: "21600"
+            - name: CANARY_GEMINI_KEY
+              valueFrom:
+                secretKeyRef: {name: canary, key: gemini-key}
+            - name: CANARY_AWS_ID
+              valueFrom:
+                secretKeyRef: {name: canary, key: aws-id}
+            - name: CANARY_AWS_SECRET
+              valueFrom:
+                secretKeyRef: {name: canary, key: aws-secret}
+            - name: CANARY_URL
+              valueFrom:
+                secretKeyRef: {name: canary, key: canary-url}
+          ports:
+            - name: http
+              containerPort: 3000
+          resources:
+            requests: {cpu: "500m", memory: "1Gi"}
+            # Hard cap so the miner cannot starve anything else on the box.
+            # 3 GB guest + QEMU overhead; size the node so ~1 GB of headroom is
+            # left above this — memory is the tightest constraint in the design.
+            limits: {cpu: "2500m", memory: "3840Mi"}
+          volumeMounts:
+            - {name: evidence, mountPath: /evidence}
+            - {name: config, mountPath: /config}
+            - {name: kvm, mountPath: /dev/kvm}
+            - {name: tun, mountPath: /dev/net/tun}
+      volumes:
+        - name: evidence
+          persistentVolumeClaim: {claimName: evidence}
+        - name: config
+          configMap: {name: honeypot-scripts, defaultMode: 0755}
+        - name: kvm
+          hostPath: {path: /dev/kvm, type: CharDevice}
+        - name: tun
+          hostPath: {path: /dev/net/tun, type: CharDevice}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: honeypot
+  namespace: honeypot
+spec:
+  selector: {app: honeypot}
+  ports:
+    - name: http
+      port: 80
+      targetPort: 3000
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: honeypot
+  namespace: honeypot
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-production
+    kubernetes.io/ingress.class: traefik
+spec:
+  rules:
+    # __HONEYPOT_HOST__ is substituted by deploy.sh from $HONEYPOT_HOST. Keep the
+    # real hostname out of version control: publishing it advertises the exact
+    # public address of a deliberately exploitable service.
+    - host: __HONEYPOT_HOST__
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: honeypot
+                port: {name: http}
+  tls:
+    - hosts: [__HONEYPOT_HOST__]
+      secretName: honeypot-tls
+---
+# Defence in depth. The primary egress fence is nftables inside the container
+# (net-setup.sh) and it governs the VM. This policy governs the *container*,
+# and is what stands up if someone escapes QEMU into it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: honeypot-egress
+  namespace: honeypot
+spec:
+  podSelector:
+    matchLabels: {app: honeypot}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # Only Traefik may reach it.
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports:
+        - {protocol: TCP, port: 3000}
+  egress:
+    # DNS only, and only to the cluster resolver.
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # Internet, with every private range carved out.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8         # LAN + k3s pod/service networks
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16

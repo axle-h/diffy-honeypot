@@ -1,0 +1,28 @@
+# Preserve the real client IP through k3s ServiceLB.
+#
+# Default is externalTrafficPolicy: Cluster, where klipper (the svclb DaemonSet)
+# MASQUERADEs before Traefik sees the packet. Traefik then stamps its own view
+# into X-Forwarded-For / X-Real-Ip, so every request arrives looking like it came
+# from 10.42.0.1 and the attacker's address is unrecoverable — from the app logs
+# AND from the honeypot pcap.
+#
+# `Local` skips that SNAT hop. On a multi-node cluster it means only nodes running
+# a Traefik pod accept traffic — on a single-node cluster there is no availability
+# trade-off.
+#
+# Traefik is managed by k3s's packaged HelmChart, so editing the Service object
+# directly gets reverted on the next reconcile. HelmChartConfig is the supported
+# override point.
+#
+# CLUSTER-WIDE CHANGE: applying this restarts Traefik, which is a few seconds of
+# downtime for every ingress on the cluster, not just the honeypot.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    service:
+      spec:
+        externalTrafficPolicy: Local

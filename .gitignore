@@ -1,0 +1,38 @@
+# ---------------------------------------------------------------------------
+# Evidence must never be committed. It contains attacker infrastructure, real
+# source IPs, whatever credentials the payload carried, and — if the honeypot
+# ever ran against a real image — secrets baked into that image.
+# ---------------------------------------------------------------------------
+incidents/
+evidence/
+pcap/
+mem/
+requests/
+snapshots/
+logs/
+*.pcap
+*.raw
+*.qcow2
+*.iso
+alerts.log
+alerts-archive-*.log
+index.json
+index-final-*.json
+MANIFEST.txt
+MANIFEST.sha256
+guest-disk-*.raw
+
+# Local deployment config — this is where a real canarytoken would land.
+site.env
+k8s/*.local.yaml
+*.local.yaml
+
+# Local tooling / machine state
+.claude/settings.local.json
+.kube/
+kubeconfig*
+*.key
+*.pem
+*.crt
+.env
+.env.*

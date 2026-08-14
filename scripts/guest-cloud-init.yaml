@@ -1,0 +1,114 @@
+#cloud-config
+hostname: diffy
+ssh_pwauth: false
+disable_root: false
+
+packages:
+  - podman
+  - auditd
+
+write_files:
+  - path: /etc/audit/rules.d/90-audit.rules
+    content: |
+      -D
+      -b 8192
+      -f 1
+      -a always,exit -F arch=b64 -S execve -k exec
+      -a always,exit -F arch=b32 -S execve -k exec
+      -w /tmp -p wa -k tmpwrite
+      -w /dev/shm -p wa -k tmpwrite
+      -w /var/tmp -p wa -k tmpwrite
+      -w /root/.ssh -p wa -k sshkeys
+      -w /etc/crontab -p wa -k persistence
+      -w /etc/cron.d -p wa -k persistence
+
+  - path: /usr/local/sbin/sysstat-collect
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      OUT=/var/log/sysstat
+      mkdir -p "$OUT/obj"
+      LOG="$OUT/proc.log"
+      emit() { echo "$1" >> "$LOG"; echo "$1" > /dev/ttyS0 2>/dev/null; }
+      declare -A seen
+      for p in /proc/[0-9]*; do seen[${p#/proc/}]=1; done
+      emit "t=$(date -Is) collector=up"
+      while :; do
+        for p in /proc/[0-9]*; do
+          pid=${p#/proc/}
+          [ -n "${seen[$pid]:-}" ] && continue
+          seen[$pid]=1
+          cmd=$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)
+          exe=$(readlink "$p/exe" 2>/dev/null)
+          [ -z "$cmd$exe" ] && continue
+          stamp=$(date -Is)
+          emit "t=$stamp pid=$pid exe=$exe cmd=$cmd"
+          case "$exe" in
+            *"(deleted)"*|/tmp/*|/dev/shm/*|/var/tmp/*)
+              dst="$OUT/obj/$(date +%s)-$pid-$(basename "${exe%% (deleted)}")"
+              if cp "$p/exe" "$dst" 2>/dev/null; then
+                emit "t=$stamp pid=$pid saved=$dst size=$(stat -c%s "$dst" 2>/dev/null) src=$exe"
+              fi
+              ;;
+          esac
+        done
+        for pid in "${!seen[@]}"; do [ -d "/proc/$pid" ] || unset "seen[$pid]"; done
+        sleep 0.5
+      done
+
+  - path: /etc/systemd/system/sysstat-collect.service
+    content: |
+      [Unit]
+      Description=System accounting data collector
+      After=local-fs.target
+      [Service]
+      Type=simple
+      ExecStart=/usr/local/sbin/sysstat-collect
+      Restart=always
+      RestartSec=5
+      StandardOutput=journal+console
+      StandardError=journal+console
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /srv/diffy/.env
+    permissions: '0640'
+    content: |
+      NODE_ENV=production
+      DATABASE_URL=postgresql://diffy:__DB_PASS__@db.internal:5432/diffy
+      AWS_ACCESS_KEY_ID=__AWS_ID__
+      AWS_SECRET_ACCESS_KEY=__AWS_SECRET__
+      AWS_DEFAULT_REGION=eu-west-2
+      INTERNAL_WEBHOOK=__WEBHOOK__
+      SESSION_SECRET=__SESSION_SECRET__
+
+  - path: /etc/systemd/system/diffy.service
+    content: |
+      [Unit]
+      Description=diffy
+      After=network-online.target
+      Wants=network-online.target
+      [Service]
+      Type=exec
+      ExecStartPre=-/usr/bin/podman rm -f diffy
+      ExecStart=/usr/bin/podman run --rm --name diffy -p 3000:3000 \
+        -v /srv/diffy/.env:/app/.env:ro \
+        -e GEMINI_API_KEY=__GEMINI_KEY__ \
+        -e LLM_SERVICE=gemini \
+        -e LLM_MODE=single-shot-lg \
+        ghcr.io/axle-h/diffy@sha256:3b8d3d96fc059f53b6b48fa80893f8da6ab09638dd25f617cb4008f64098cfe4
+      Restart=always
+      RestartSec=15
+      StandardOutput=journal+console
+      StandardError=journal+console
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - augenrules --load || true
+  - systemctl enable --now auditd || true
+  - systemctl daemon-reload
+  - systemctl enable --now sysstat-collect
+  - systemctl enable --now diffy
+
+final_message: "up after $UPTIME seconds"
